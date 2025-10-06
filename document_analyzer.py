@@ -1,20 +1,182 @@
-import ollama
-from datetime import datetime
-import time
 import json
+import re
+import sys
+from datetime import datetime
+
+import ollama
 from colorama import Fore, Style
 
-valid_types = {
+BASE_CATEGORY_DESCRIPTIONS = {
     "facture": "A bill or invoice for goods or services",
     "devis": "A quote or estimate for goods or services",
     "mail": "An email or written correspondence",
     "arrêt maladie": "A medical certificate or sick leave document",
     "impots": "Tax-related documents or forms",
     "relevé de comptes": "Bank statement or account summary",
-    "autres": "Any other type of document not fitting the above categories",
+    "autres": "Miscellaneous documents not matching other categories",
 }
+CATEGORY_FALLBACK_DESCRIPTION = "Existing category discovered in output directory"
 
-ollamaModel = "Llama3.2"
+category_descriptions = dict(BASE_CATEGORY_DESCRIPTIONS)
+
+# ollamaModel = "qwen2.5:32b"
+ollamaModel = "qwen2.5:14b"
+
+
+def set_known_categories(categories):
+    """Seed the category list with directories already present on disk."""
+    global category_descriptions
+    for category in categories:
+        normalized = (category or "").strip()
+        if not normalized:
+            continue
+        if normalized not in category_descriptions:
+            category_descriptions[normalized] = CATEGORY_FALLBACK_DESCRIPTION
+
+
+def register_category(category_name):
+    """Track new categories introduced during processing."""
+    global category_descriptions
+    normalized = (category_name or "").strip()
+    if not normalized:
+        return
+    if normalized.lower() == "uncategorized":
+        return
+    if normalized not in category_descriptions:
+        category_descriptions[normalized] = (
+            "Model-introduced category; verify it matches existing taxonomy"
+        )
+
+
+def _category_prompt_block():
+    if not category_descriptions:
+        return "No existing categories yet."
+    lines = [
+        f"- {name}: {description}"
+        for name, description in sorted(category_descriptions.items())
+    ]
+    return "\n".join(lines)
+
+
+def _latest_sentence(text):
+    matches = re.findall(r"[^.!?]*[.!?]", text)
+    if matches:
+        return matches[-1].strip()
+    return text.strip()[-120:]
+
+
+def _display_live_status(text):
+    snippet = _latest_sentence(text)
+    snippet = snippet.replace("\n", " ").replace("\r", " ")
+    line = f"LLM ▶ {snippet[-120:]}"
+    sys.stdout.write("\r\033[K" + line)
+    sys.stdout.flush()
+
+
+def _clear_live_status():
+    sys.stdout.write("\r\033[K")
+    sys.stdout.flush()
+
+
+def _stream_chat(model, messages, tools=None):
+    stream = ollama.chat(model=model, messages=messages, tools=tools, stream=True)
+    content_buffer = ""
+    tool_calls = None
+    role = "assistant"
+    try:
+        for chunk in stream:
+            message = chunk.get("message", {})
+            if message.get("role"):
+                role = message["role"]
+            if "tool_calls" in message:
+                tool_calls = message["tool_calls"]
+            piece = message.get("content", "")
+            if piece:
+                content_buffer += piece
+                _display_live_status(content_buffer)
+            if chunk.get("done"):
+                break
+    finally:
+        _clear_live_status()
+
+    message_payload = {"role": role, "content": content_buffer}
+    if tool_calls:
+        message_payload["tool_calls"] = tool_calls
+
+    return {"message": message_payload}
+
+
+def _parse_json_payload(raw_payload, task_label):
+    candidate = raw_payload.strip()
+    if not candidate:
+        raise ValueError(f"Model returned empty payload for {task_label}.")
+
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        match = re.search(r"\{[\s\S]*\}", candidate)
+        if match:
+            try:
+                return json.loads(match.group(0))
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Failed to decode JSON payload for {task_label}: {candidate}"
+                ) from exc
+        raise ValueError(
+            f"Model returned non-JSON content for {task_label}: {candidate}"
+        )
+
+
+def _extract_response_payload(response, task_label):
+    message = response.get("message", {}) if isinstance(response, dict) else {}
+    tool_calls = message.get("tool_calls") or []
+
+    if tool_calls:
+        arguments = tool_calls[0]["function"].get("arguments", {})
+        if isinstance(arguments, str):
+            try:
+                return json.loads(arguments)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Unable to decode tool arguments for {task_label}: {arguments}"
+                ) from exc
+        return arguments
+
+    content = message.get("content", "")
+    if content:
+        return _parse_json_payload(content, task_label)
+
+    raise ValueError(
+        f"Model response missing tool call or JSON payload for {task_label}."
+    )
+
+
+def _invoke_with_tools(messages, tools, task_label, fallback_hint):
+    """Call Ollama chat API and normalize tool or JSON responses."""
+    try:
+        response = _stream_chat(
+            model=ollamaModel,
+            messages=messages,
+            tools=tools,
+        )
+        return _extract_response_payload(response, task_label)
+    except ValueError:
+        fallback_messages = [dict(message) for message in messages]
+        if fallback_messages:
+            fallback_messages[-1]["content"] = (
+                f"{fallback_messages[-1]['content']}\n\n"
+                f"Return only JSON matching {fallback_hint}."
+            )
+
+        fallback_response = _stream_chat(
+            model=ollamaModel,
+            messages=fallback_messages,
+            tools=None,
+        )
+        return _parse_json_payload(
+            fallback_response.get("message", {}).get("content", ""),
+            task_label,
+        )
 
 
 def retry_extraction(extraction_func, content, max_retries=3):
@@ -47,8 +209,7 @@ def retry_extraction(extraction_func, content, max_retries=3):
 
 def extract_subject(content):
     """Extracts the subject from the document content."""
-    response = ollama.chat(
-        model=ollamaModel,
+    response = _invoke_with_tools(
         messages=[
             {
                 "role": "system",
@@ -102,16 +263,16 @@ Provide your extraction using the push_extracted_date function.""",
                 },
             }
         ],
+        task_label="extract_subject",
+        fallback_hint={"subject": "string", "reasoning": "string"},
     )
 
-    # return json.loads(response['message']['tool_calls'][0]['function']['arguments'])
-    return response["message"]["tool_calls"][0]["function"]["arguments"]
+    return response
 
 
 def extract_date(content):
     """Extracts the date from the document content."""
-    response = ollama.chat(
-        model=ollamaModel,
+    response = _invoke_with_tools(
         messages=[
             {
                 "role": "system",
@@ -170,20 +331,18 @@ Provide your extraction using the push_extracted_date function.""",
                 },
             }
         ],
+        task_label="extract_date",
+        fallback_hint={"date": "YYYY-MM-DD", "reasoning": "string"},
     )
 
-    # return json.loads(response['message']['tool_calls'][0]['function']['arguments'])
-    return response["message"]["tool_calls"][0]["function"]["arguments"]
+    return response
 
 
 def extract_type(content):
     """Extracts the document type from the content."""
-    type_descriptions = "\n".join(
-        [f"- {type}: {description}" for type, description in valid_types.items()]
-    )
+    type_descriptions = _category_prompt_block()
 
-    response = ollama.chat(
-        model=ollamaModel,
+    response = _invoke_with_tools(
         messages=[
             {
                 "role": "system",
@@ -191,17 +350,17 @@ def extract_type(content):
             },
             {
                 "role": "user",
-                "content": f"""Analyze the following document content and determine its type based on the given categories.
+                "content": f"""Analyze the following document content and determine its type based on the known categories.
 
-Document Types:
+Known Categories:
 {type_descriptions}
 
 Instructions:
 1. Carefully read through the entire document content.
 2. Consider the structure, language, and purpose of the document.
-3. Match the document's characteristics to the most appropriate type from the list provided.
-4. If uncertain between multiple types, explain your reasoning for each possibility.
-5. If no type seems to fit well, use 'autres' and explain why.
+3. Prefer reusing one of the known categories when it is a good fit.
+4. If no category fits, propose a concise new category name (avoid duplicates and overly generic labels).
+5. Explain the reasoning behind your choice, including why you selected or introduced the category.
 
 Thought Process:
 1. What is the main purpose of this document?
@@ -235,7 +394,6 @@ Provide your classification using the push_extracted_type function.""",
                             "type": {
                                 "type": "string",
                                 "description": "The type of document.",
-                                "enum": list(valid_types.keys()),
                             },
                             "reasoning": {
                                 "type": "string",
@@ -247,15 +405,18 @@ Provide your classification using the push_extracted_type function.""",
                 },
             }
         ],
+        task_label="extract_type",
+        fallback_hint={"type": "string", "reasoning": "string"},
     )
 
-    # extracted_info = json.loads(
-    #     response['message']['tool_calls'][0]['function']['arguments'])
-    extracted_info = response["message"]["tool_calls"][0]["function"]["arguments"]
+    extracted_info = response
+    doc_type = extracted_info.get("type")
+    type_description = category_descriptions.get(
+        doc_type, "New category (pending validation)"
+    )
 
     print(
-        f"{Fore.CYAN}Extracted type:{Style.RESET_ALL} {
-            extracted_info['type']} ({valid_types[extracted_info['type']]})"
+        f"{Fore.CYAN}Extracted type:{Style.RESET_ALL} {doc_type} ({type_description})"
     )
     print(
         f"{Fore.CYAN}Reasoning:{Style.RESET_ALL} {
@@ -266,8 +427,7 @@ Provide your classification using the push_extracted_type function.""",
 
 def extract_emitter(content):
     """Extracts the emitter from the document content."""
-    response = ollama.chat(
-        model=ollamaModel,
+    response = _invoke_with_tools(
         messages=[
             {
                 "role": "system",
@@ -328,16 +488,20 @@ Provide your extraction using the push_extracted_emitter function.""",
                 },
             }
         ],
+        task_label="extract_emitter",
+        fallback_hint={
+            "emitter": "string",
+            "confidence": "High|Medium|Low",
+            "reasoning": "string",
+        },
     )
 
-    # return json.loads(response['message']['tool_calls'][0]['function']['arguments'])
-    return response["message"]["tool_calls"][0]["function"]["arguments"]
+    return response
 
 
 def extract_recipient(content):
     """Extracts the recipient from the document content."""
-    response = ollama.chat(
-        model=ollamaModel,
+    response = _invoke_with_tools(
         messages=[
             {
                 "role": "system",
@@ -406,10 +570,15 @@ Provide your extraction using the push_extracted_recipient function.""",
                 },
             }
         ],
+        task_label="extract_recipient",
+        fallback_hint={
+            "recipient": "Jérôme|Pauline|Grégoire|OLTMANNS|WAX",
+            "confidence": "High|Medium|Low",
+            "reasoning": "string",
+        },
     )
 
-    # return json.loads(response['message']['tool_calls'][0]['function']['arguments'])
-    return response["message"]["tool_calls"][0]["function"]["arguments"]
+    return response
 
 
 def analyze_document(content, max_retries=3):
@@ -418,125 +587,111 @@ def analyze_document(content, max_retries=3):
 
     :param content: The text content of the document.
     :param max_retries: Maximum number of retry attempts for each extraction (default is 3).
-    :return: A dictionary containing extracted information or None if critical extractions fail.
+    :return: A dictionary containing extracted information and an incomplete_fields list.
     """
-    extracted_info = {}
+    extracted_info = {"incomplete_fields": []}
 
     # Extract subject with retry
     subject_info = retry_extraction(extract_subject, content, max_retries)
     if subject_info:
         extracted_info["subject"] = subject_info["subject"]
         print(
-            f"{Fore.GREEN}Subject extracted:{
-                Style.RESET_ALL} {subject_info['subject']}"
+            f"{Fore.GREEN}Subject extracted:{Style.RESET_ALL} {subject_info['subject']}"
         )
-        print(
-            f"{Fore.CYAN}Reasoning:{Style.RESET_ALL} {
-                subject_info['reasoning']}"
-        )
+        print(f"{Fore.CYAN}Reasoning:{Style.RESET_ALL} {subject_info['reasoning']}")
     else:
+        extracted_info["subject"] = None
+        extracted_info["incomplete_fields"].append("subject")
         print(
-            f"{Fore.RED}Failed to extract subject after all retries. Aborting analysis.{
-                Style.RESET_ALL}"
+            f"{Fore.YELLOW}Subject extraction failed after retries. Marking as incomplete and continuing.{Style.RESET_ALL}"
         )
-        return None
 
     # Extract date with retry
     date_info = retry_extraction(extract_date, content, max_retries)
     if date_info:
         extracted_info["date"] = date_info["date"]
-        print(
-            f"{Fore.GREEN}Date extracted:{
-                Style.RESET_ALL} {date_info['date']}"
-        )
-        print(
-            f"{Fore.CYAN}Reasoning:{Style.RESET_ALL} {
-                date_info['reasoning']}"
-        )
+        print(f"{Fore.GREEN}Date extracted:{Style.RESET_ALL} {date_info['date']}")
+        print(f"{Fore.CYAN}Reasoning:{Style.RESET_ALL} {date_info['reasoning']}")
     else:
+        extracted_info["date"] = None
+        extracted_info["incomplete_fields"].append("date")
         print(
-            f"{Fore.RED}Failed to extract date after all retries. Aborting analysis.{
-                Style.RESET_ALL}"
+            f"{Fore.YELLOW}Date extraction failed after retries. Marking as incomplete and continuing.{Style.RESET_ALL}"
         )
-        return None
 
     # Extract type with retry
     type_info = retry_extraction(extract_type, content, max_retries)
     if type_info:
         extracted_info["type"] = type_info["type"]
     else:
+        extracted_info["type"] = "uncategorized"
+        extracted_info["incomplete_fields"].append("type")
         print(
-            f"{Fore.RED}Failed to extract document type after all retries. Aborting analysis.{
-                Style.RESET_ALL}"
+            f"{Fore.YELLOW}Document type extraction failed after retries. Defaulting to 'uncategorized'.{Style.RESET_ALL}"
         )
-        return None
 
     # Extract emitter with retry
     emitter_info = retry_extraction(extract_emitter, content, max_retries)
     if emitter_info:
         extracted_info["emitter"] = emitter_info["emitter"]
+        extracted_info["emitter_confidence"] = emitter_info["confidence"]
         print(
-            f"{Fore.GREEN}Emitter extracted:{
-                Style.RESET_ALL} {emitter_info['emitter']}"
+            f"{Fore.GREEN}Emitter extracted:{Style.RESET_ALL} {emitter_info['emitter']}"
         )
-        print(
-            f"{Fore.CYAN}Confidence:{Style.RESET_ALL} {
-                emitter_info['confidence']}"
-        )
-        print(
-            f"{Fore.CYAN}Reasoning:{Style.RESET_ALL} {
-                emitter_info['reasoning']}"
-        )
+        print(f"{Fore.CYAN}Confidence:{Style.RESET_ALL} {emitter_info['confidence']}")
+        print(f"{Fore.CYAN}Reasoning:{Style.RESET_ALL} {emitter_info['reasoning']}")
     else:
+        extracted_info["emitter"] = None
+        extracted_info["incomplete_fields"].append("emitter")
         print(
-            f"{Fore.YELLOW}Failed to extract emitter after all retries. Continuing with partial information.{
-                Style.RESET_ALL}"
+            f"{Fore.YELLOW}Emitter extraction failed after retries. Marking as incomplete and continuing.{Style.RESET_ALL}"
         )
 
     # Extract recipient with retry
     recipient_info = retry_extraction(extract_recipient, content, max_retries)
     if recipient_info:
         extracted_info["recipient"] = recipient_info["recipient"]
+        extracted_info["recipient_confidence"] = recipient_info["confidence"]
         print(
-            f"{Fore.GREEN}Recipient extracted:{
-                Style.RESET_ALL} {recipient_info['recipient']}"
+            f"{Fore.GREEN}Recipient extracted:{Style.RESET_ALL} {recipient_info['recipient']}"
         )
-        print(
-            f"{Fore.CYAN}Confidence:{Style.RESET_ALL} {
-                recipient_info['confidence']}"
-        )
-        print(
-            f"{Fore.CYAN}Reasoning:{Style.RESET_ALL} {
-                recipient_info['reasoning']}"
-        )
+        print(f"{Fore.CYAN}Confidence:{Style.RESET_ALL} {recipient_info['confidence']}")
+        print(f"{Fore.CYAN}Reasoning:{Style.RESET_ALL} {recipient_info['reasoning']}")
     else:
+        extracted_info["recipient"] = None
+        extracted_info["incomplete_fields"].append("recipient")
         print(
-            f"{Fore.YELLOW}Failed to extract recipient after all retries. Continuing with partial information.{
-                Style.RESET_ALL}"
+            f"{Fore.YELLOW}Recipient extraction failed after retries. Marking as incomplete and continuing.{Style.RESET_ALL}"
         )
 
-    try:
-        # Validate date format
-        datetime.strptime(extracted_info["date"], "%Y-%m-%d")
-
-        # Validate document type
-        if extracted_info["type"] not in valid_types:
-            raise ValueError(
-                f"Invalid document type: {
-                    extracted_info['type']}"
+    # Validate date format when available
+    raw_date = extracted_info.get("date")
+    if raw_date:
+        try:
+            datetime.strptime(raw_date, "%Y-%m-%d")
+        except ValueError as exc:
+            print(
+                f"{Fore.YELLOW}Extracted date '{raw_date}' is invalid: {exc}. Marking as incomplete.{Style.RESET_ALL}"
             )
+            extracted_info["date"] = None
+            if "date" not in extracted_info["incomplete_fields"]:
+                extracted_info["incomplete_fields"].append("date")
 
-        print(f"{Fore.GREEN}Final extracted information:{Style.RESET_ALL}")
-        for key, value in extracted_info.items():
-            print(f"  {Fore.CYAN}{key}:{Style.RESET_ALL} {value}")
-        return extracted_info
+    register_category(extracted_info.get("type"))
 
-    except Exception as e:
+    print(f"{Fore.GREEN}Final extracted information:{Style.RESET_ALL}")
+    for key, value in extracted_info.items():
+        if key == "incomplete_fields":
+            continue
+        print(f"  {Fore.CYAN}{key}:{Style.RESET_ALL} {value}")
+
+    if extracted_info["incomplete_fields"]:
         print(
-            f"{Fore.RED}Error in final validation: {
-                str(e)}{Style.RESET_ALL}"
+            f"{Fore.YELLOW}Incomplete fields:{Style.RESET_ALL} {
+                ', '.join(extracted_info['incomplete_fields'])}"
         )
-        return None
+
+    return extracted_info
 
 
 # Main execution
